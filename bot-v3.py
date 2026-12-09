@@ -1,6 +1,14 @@
 """
-Koval Bot v8 — Business auto-reply ច្រើនភាសា (ហៅឈ្មោះពេញ) + សុវត្ថិភាព + Link Scanner ស្វ័យប្រវត្តិ
-+ ព័ត៌មានអ្នកផ្ញើ + ការពារសិទ្ធិប្រើ Bot (ត្រូវមានការអនុញ្ញាតពីម្ចាស់)
+Koval Bot v10 — Business auto-reply ច្រើនភាសា (ហៅឈ្មោះពេញ) + សុវត្ថិភាព + Link Scanner ស្វ័យប្រវត្តិ
++ ព័ត៌មានអ្នកផ្ញើ + ការពារសិទ្ធិប្រើ Bot + ម៉ូដសម្រាក Do Not Disturb (/dnd) + លុបសារស្វ័យប្រវត្តិក្រោយ 24ម៉ោង
+
+⚠️ មុខងារលុបសារស្វ័យប្រវត្តិ ត្រូវការ៖
+  ១. `pip install "python-telegram-bot[job-queue]"` (មាននៅក្នុង requirements.txt រួចហើយ)
+  ២. ពេល link Bot ទៅ Telegram Business (Settings > Telegram Business > Chat Automation) ត្រូវ
+     បើកសិទ្ធិ «Delete sent messages» ឱ្យ Bot។ បើចង់លុបសាររបស់អតិថិជនខ្លួនឯងផង (AUTO_DELETE_SCOPE=all)
+     ត្រូវបើក «Delete messages of other participants» បន្ថែម។ គ្មានសិទ្ធិនេះទេ ការលុបនឹងបរាជ័យស្ងាត់ៗ។
+  ៣. Telegram អាចដាក់កម្រិតពេលវេលាលុបសារចាស់ (ជាធម្មតាមិនលើសពី ~48ម៉ោង) — ដូច្នេះកុំកំណត់ AUTO_DELETE_HOURS
+     ធំជាង 47 បើចង់ឱ្យការលុបដំណើរការជាប់លាប់។
 
 Environment Variables:
   BOT_TOKEN            (ចាំបាច់)  token ពី @BotFather
@@ -19,6 +27,9 @@ Environment Variables:
   RATE_LIMIT_MAX / RATE_LIMIT_WINDOW  (លំនាំដើម 6 សារ / 20 វិនាទី)
   DATA_DIR             ថតរក្សាទុក state.json (Railway: ភ្ជាប់ Volume ទើបមិនបាត់)
   LOG_MESSAGE_CONTENT  true/false  (លំនាំដើម false — មិនកត់ត្រាខ្លឹមសារសារ)
+  AUTO_DELETE_HOURS    ចំនួនម៉ោងរង់ចាំមុនលុបសារស្វ័យប្រវត្តិ (លំនាំដើម 24, ដាក់ 0 ដើម្បីបិទ; ប្តូរពេលរត់បានដោយ /autodelete)
+  AUTO_DELETE_SCOPE    bot = លុបតែសារដែល Bot ឆ្លើយតប (លំនាំដើម) | all = លុបទាំងសាររបស់អតិថិជនខ្លួនឯងផង
+  AUTO_DELETE_SWEEP_SECONDS  រយៈពេលរវាងការត្រួតពិនិត្យសារដែលដល់ពេលលុប (លំនាំដើម 300)
 """
 
 import asyncio
@@ -90,6 +101,12 @@ MAX_LINKS_PER_MESSAGE = 5
 SCAN_CACHE_TTL = 3600
 DATA_DIR = Path(os.environ.get("DATA_DIR", "."))
 
+AUTO_DELETE_HOURS_DEFAULT = float(os.environ.get("AUTO_DELETE_HOURS", "24") or 0)
+AUTO_DELETE_SCOPE = os.environ.get("AUTO_DELETE_SCOPE", "bot").strip().lower()  # bot | all
+AUTO_DELETE_SWEEP_SECONDS = _int("AUTO_DELETE_SWEEP_SECONDS", 300)
+AUTO_DELETE_MAX_ATTEMPTS = 3
+AUTO_DELETE_BATCH_SIZE = 100  # កម្រិត Telegram ក្នុងមួយការហៅ deleteBusinessMessages
+
 STARTED_AT = time.time()
 
 # ───────────────────────────── Logging (លាក់ token) ─────────────────────────────
@@ -128,6 +145,10 @@ class State:
         self.allowed: set[int] = set()  # អ្នកប្រើដែលម្ចាស់បានអនុញ្ញាតដោយដៃ (/allow)
         self.stats: dict[str, int] = defaultdict(int)
         self.conn_owner: dict[str, int] = {}  # business_connection_id -> owner user id
+        self.dnd_enabled: bool = False  # ពេលសម្រាក (Do Not Disturb)
+        self.dnd_until: float = 0.0  # unix time ផុតកំណត់ដោយស្វ័យប្រវត្តិ, 0 = មិនកំណត់ (ត្រូវបិទដោយដៃ)
+        self.auto_delete_hours: float = AUTO_DELETE_HOURS_DEFAULT  # 0 = បិទ
+        self.pending_deletes: list[dict] = []  # សារដែលកំពុងរង់ចាំលុប
         self._load()
 
     def _load(self) -> None:
@@ -136,6 +157,10 @@ class State:
             self.blocked = {int(x) for x in data.get("blocked", [])}
             self.allowed = {int(x) for x in data.get("allowed", [])}
             self.stats.update({k: int(v) for k, v in data.get("stats", {}).items()})
+            self.dnd_enabled = bool(data.get("dnd_enabled", False))
+            self.dnd_until = float(data.get("dnd_until", 0.0))
+            self.auto_delete_hours = float(data.get("auto_delete_hours", AUTO_DELETE_HOURS_DEFAULT))
+            self.pending_deletes = list(data.get("pending_deletes", []))
         except FileNotFoundError:
             pass
         except Exception:
@@ -147,7 +172,15 @@ class State:
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(
                 json.dumps(
-                    {"blocked": sorted(self.blocked), "allowed": sorted(self.allowed), "stats": self.stats},
+                    {
+                        "blocked": sorted(self.blocked),
+                        "allowed": sorted(self.allowed),
+                        "stats": self.stats,
+                        "dnd_enabled": self.dnd_enabled,
+                        "dnd_until": self.dnd_until,
+                        "auto_delete_hours": self.auto_delete_hours,
+                        "pending_deletes": self.pending_deletes[-5000:],  # កំណត់កុំឱ្យធំពេក
+                    },
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
@@ -608,6 +641,71 @@ async def get_connection_owner(context: ContextTypes.DEFAULT_TYPE, conn_id: str 
         return None
 
 
+# ───────────────────────────── លុបសារស្វ័យប្រវត្តិក្រោយ N ម៉ោង ─────────────────────────────
+
+_delete_support: bool | None = None  # None = មិនទាន់ឆែក, True/False = លទ្ធផលឆែករួច
+
+
+def queue_delete(business_connection_id: str | None, chat_id: int, message_id: int) -> None:
+    """ដាក់សារចូលជួរ លុបក្រោយ state.auto_delete_hours ម៉ោង (0 = បិទមុខងារនេះ)។"""
+    if state.auto_delete_hours <= 0 or not business_connection_id:
+        return
+    state.pending_deletes.append({
+        "bcid": business_connection_id,
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "delete_at": time.time() + state.auto_delete_hours * 3600,
+        "attempts": 0,
+    })
+    state.save()
+
+
+async def sweep_pending_deletes(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Job ដែលរត់ជារៀងរាល់ចន្លោះពេល ត្រួតពិនិត្យ និងលុបសារដែលដល់ពេល។"""
+    global _delete_support
+    now = time.time()
+    due = [d for d in state.pending_deletes if d.get("delete_at", 0) <= now]
+    if not due:
+        return
+
+    due_ids = {id(d) for d in due}
+    delete_fn = getattr(context.bot, "delete_business_messages", None)
+    if delete_fn is None:
+        if _delete_support is not False:
+            _delete_support = False
+            logger.warning(
+                "python-telegram-bot ជំនាន់នេះគ្មាន delete_business_messages ទេ — "
+                "សូម upgrade: pip install -U \"python-telegram-bot[job-queue]\". "
+                "មុខងារលុបសារស្វ័យប្រវត្តិនឹងមិនដំណើរការទេ។"
+            )
+        state.pending_deletes = [d for d in state.pending_deletes if id(d) not in due_ids]
+        state.save()
+        return
+    _delete_support = True
+
+    by_conn: dict[str, list[dict]] = defaultdict(list)
+    for d in due:
+        by_conn[d["bcid"]].append(d)
+
+    failed: list[dict] = []
+    for bcid, items in by_conn.items():
+        for i in range(0, len(items), AUTO_DELETE_BATCH_SIZE):
+            chunk = items[i:i + AUTO_DELETE_BATCH_SIZE]
+            ids = [c["message_id"] for c in chunk]
+            try:
+                await delete_fn(business_connection_id=bcid, message_ids=ids)
+            except Exception as exc:
+                logger.warning("លុបសារស្វ័យប្រវត្តិមិនបានលុប (%s) — ប្រហែលគ្មានសិទ្ធិ Delete sent messages",
+                                type(exc).__name__)
+                for c in chunk:
+                    c["attempts"] = c.get("attempts", 0) + 1
+                    if c["attempts"] < AUTO_DELETE_MAX_ATTEMPTS:
+                        failed.append(c)
+
+    state.pending_deletes = [d for d in state.pending_deletes if id(d) not in due_ids] + failed
+    state.save()
+
+
 # ───────────────────────────── Public commands ─────────────────────────────
 
 
@@ -637,7 +735,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "/status — ស្ថានភាព\n/block <chat_id> — ទប់ស្កាត់\n"
             "/unblock <chat_id> — ដោះចេញ\n/blocked — បញ្ជីទប់ស្កាត់\n"
             "/allow <id> — អនុញ្ញាតអ្នកប្រើថ្មី\n/deny <id> — ដកសិទ្ធិ\n/allowed — បញ្ជីអ្នកដែលអនុញ្ញាត\n"
-            "/security — ណែនាំការពារគណនី"
+            "/dnd on|off — បើក/បិទម៉ូដសម្រាក (Do Not Disturb)\n"
+            "/autodelete <ម៉ោង>|off — គ្រប់គ្រងលុបសារស្វ័យប្រវត្តិ\n/security — ណែនាំការពារគណនី"
         )
     await update.message.reply_text(text)
 
@@ -695,7 +794,10 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"🔗 Link ស្កេន: {s['links_scanned']} | ដាក់ទង់: {s['links_flagged']}\n"
         f"🚫 ទប់ស្កាត់: {len(state.blocked)} chat | Rate-limited: {s['rate_limited']}\n"
         f"🛡 Safe Browsing: {'បើក' if SAFE_BROWSING_KEY else 'បិទ'} | "
-        f"VirusTotal: {'បើក' if VT_API_KEY else 'បិទ'}"
+        f"VirusTotal: {'បើក' if VT_API_KEY else 'បិទ'}\n"
+        f"🌙 ម៉ូដសម្រាក: {'កំពុងបើក' if dnd_active() else 'បិទ'}\n"
+        f"🗑 លុបសារស្វ័យប្រវត្តិ: {(str(state.auto_delete_hours) + ' ម៉ោង') if state.auto_delete_hours > 0 else 'បិទ'} "
+        f"| កំពុងរង់ចាំ: {len(state.pending_deletes)}"
     )
 
 
@@ -935,6 +1037,32 @@ REPLIES: dict[str, dict[str, list[str]]] = {
 }
 CAT_FALLBACK = {"where": "busy", "general": "busy"}
 
+DND_REPLIES: dict[str, list[str]] = {
+    "km": ["👋 {name} ឥឡូវម្ចាស់កំពុងសម្រាក មិនទាន់អានសារបានទេ ពេលភ្ញាក់/ទំនេរនឹងឆ្លើយតបវិញភ្លាម 🌙",
+           "🌙 {name} ម្ចាស់កំពុងសម្រាក (Do Not Disturb)។ សារត្រូវបានរក្សាទុក ពេលបើកមកវិញនឹងឆ្លើយតប។",
+           "😴 {name} ឥឡូវម្ចាស់មិនទាន់ឆ្លើយបានទេ កំពុងសម្រាក។ នឹងឆ្លើយតបវិញពេលទំនេរ។"],
+    "en": ["👋 {name} I'm resting right now and not checking messages. I'll reply once I'm back 🌙",
+           "🌙 {name} Do Not Disturb is on — your message is saved, I'll reply when I'm free."],
+    "th": ["👋 {name} ตอนนี้กำลังพักผ่อนอยู่ ยังไม่ได้เช็กข้อความ เดี๋ยวตื่น/ว่างแล้วจะตอบนะ 🌙",
+           "🌙 {name} ตอนนี้เปิดโหมดห้ามรบกวนอยู่ ข้อความถูกบันทึกไว้แล้ว เดี๋ยวตอบกลับนะ"],
+    "vi": ["👋 {name} Mình đang nghỉ ngơi, chưa xem tin nhắn. Lúc rảnh mình sẽ trả lời nhé 🌙",
+           "🌙 {name} Đang bật chế độ không làm phiền, tin nhắn đã được lưu, lát mình trả lời."],
+    "lo": ["👋 {name} ດຽວນີ້ກຳລັງພັກຜ່ອນ ຍັງບໍ່ທັນເຫັນຂໍ້ຄວາມ ຫວ່າງແລ້ວຈະຕອບກັບເດີ 🌙",
+           "🌙 {name} ກຳລັງເປີດໂໝດຫ້າມລົບກວນ ຂໍ້ຄວາມຖືກບັນທຶກໄວ້ແລ້ວ ເດີ່ວຕອບກັບ"],
+    "zh": ["👋 {name} 我现在在休息，还没看消息，稍后会回复你 🌙", "🌙 {name} 勿扰模式开启中，消息已保存，有空会回复。"],
+    "ja": ["👋 {name} 今休んでいて、まだメッセージを見ていません。あとで返信するね 🌙",
+           "🌙 {name} おやすみモード中です。メッセージは保存されています、後で返信します。"],
+    "ko": ["👋 {name} 지금 쉬고 있어서 메시지를 못 봤어요. 나중에 답장할게요 🌙",
+           "🌙 {name} 방해 금지 모드예요. 메시지는 저장되어 있으니 나중에 답장할게요."],
+    "ru": ["👋 {name} Сейчас отдыхаю, ещё не видел(а) сообщение. Отвечу позже 🌙",
+           "🌙 {name} Включён режим «не беспокоить». Сообщение сохранено, отвечу позже."],
+    "id": ["👋 {name} Aku lagi istirahat, belum cek pesan. Nanti kubalas ya 🌙",
+           "🌙 {name} Mode jangan ganggu aktif. Pesanmu tersimpan, nanti kubalas."],
+}
+
+DND_DURATION_RE = re.compile(r"^(\d+)\s*([mhd])$", re.I)
+DND_UNITS = {"m": 60, "h": 3600, "d": 86400}
+
 GREET_LATIN = {"hello", "hi", "hey", "bro", "halo", "hai", "sawasdee", "sabaidee", "yo"}
 GREET_OTHER = ("សួស្តី", "អាឡូ", "ហេឡូ", "ប្រូ", "ពួកម៉ាក", "สวัสดี", "หวัดดี", "xin chào", "chào",
                "你好", "您好", "哈喽", "嗨", "こんにちは", "やあ", "もしもし", "안녕", "привет",
@@ -949,6 +1077,32 @@ PLAN_OTHER = ("ផឹក", "កាហ្វេ", "បាយ", "ដើរលេ�
 
 chat_lang: dict[int, str] = {}  # ចងចាំភាសាចុងក្រោយរបស់ chat នីមួយៗ
 _last_choice: dict[tuple, list[int]] = {}
+_dnd_last_choice: dict[tuple, list[int]] = {}
+dnd_seen_chats: set[int] = set()  # chat ដែលសរសេរមកកំឡុងពេលសម្រាក (សម្រាប់សង្ខេបពេលបើកវិញ)
+
+
+def dnd_active() -> bool:
+    """True ពេលកំពុងសម្រាក។ ប្រសិនបើផុតកំណត់ ដោះស្វ័យប្រវត្តិ (ឆែកជារៀងរាល់សារចូលមក)។"""
+    if not state.dnd_enabled:
+        return False
+    if state.dnd_until and time.time() >= state.dnd_until:
+        state.dnd_enabled = False
+        state.dnd_until = 0.0
+        state.save()
+        return False
+    return True
+
+
+def choose_dnd_reply(chat_id: int, lang: str, name: str) -> str:
+    pool = DND_REPLIES.get(lang) or DND_REPLIES["en"]
+    key = (chat_id, lang)
+    recent = _dnd_last_choice.get(key, [])[-(len(pool) - 1):] if len(pool) > 1 else []
+    options = [i for i in range(len(pool)) if i not in recent] or list(range(len(pool)))
+    idx = random.choice(options)
+    if len(_dnd_last_choice) > 5000:
+        _dnd_last_choice.clear()
+    _dnd_last_choice[key] = (_dnd_last_choice.get(key, []) + [idx])[-2:]
+    return pool[idx].format(name=name)
 
 
 def lang_from_phone(phone: str) -> str | None:
@@ -1046,13 +1200,14 @@ async def rate_ok(context: ContextTypes.DEFAULT_TYPE, owner_id: int, msg) -> boo
     if chat_limiter.allow(msg.chat.id):
         return True
     state.stats["rate_limited"] += 1
-    await notify(
-        context, owner_id,
-        f"{user_profile_line(msg.from_user)}\n\n"
-        f"⚠️ chat <code>{msg.chat.id}</code> ផ្ញើសារញឹកញាប់ពេក។\n"
-        f"ទប់ស្កាត់៖ <code>/block {msg.chat.id}</code>",
-        key=("rate", msg.chat.id),
-    )
+    if not dnd_active():  # ពេលសម្រាក កុំរំខានម្ចាស់ដោយ alert ប្រភេទនេះ
+        await notify(
+            context, owner_id,
+            f"{user_profile_line(msg.from_user)}\n\n"
+            f"⚠️ chat <code>{msg.chat.id}</code> ផ្ញើសារញឹកញាប់ពេក។\n"
+            f"ទប់ស្កាត់៖ <code>/block {msg.chat.id}</code>",
+            key=("rate", msg.chat.id),
+        )
     return False
 
 
@@ -1071,7 +1226,7 @@ async def process_links(context: ContextTypes.DEFAULT_TYPE, msg, owner_id: int, 
                 f"{head} (<code>{chat_id}</code>)\n\n{format_verdict(v)}\n\n"
                 f"ទប់ស្កាត់៖ <code>/block {chat_id}</code>",
             )
-        elif ALERT_SAFE_LINKS:
+        elif ALERT_SAFE_LINKS and not dnd_active():  # Link គ្រោះថ្នាក់/សង្ស័យ នៅតែជូនដំណឹងទោះសម្រាកក៏ដោយ
             await notify(
                 context, owner_id,
                 f"{user_profile_line(msg.from_user)}\n\n"
@@ -1097,7 +1252,10 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
 
     # Scan link ស្វ័យប្រវត្តិ → ជូនដំណឹងម្ចាស់ (មិនតបមិត្តភក្តិ ព្រោះគណនីគាត់អាចត្រូវគេលួច)
     if await process_links(context, msg, owner_id, friend, chat_id):
-        return
+        return  # កុំលុបសារដែលមាន link គួរឱ្យសង្ស័យ — ទុកជាភស្តុតាង
+
+    if AUTO_DELETE_SCOPE == "all":
+        queue_delete(msg.business_connection_id, chat_id, msg.message_id)
 
     # ភាសា៖ លេខ contact (បើជារបស់គាត់ផ្ទាល់) → អក្សរក្នុងសារ → ភាសា app → default
     phone = None
@@ -1109,12 +1267,18 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
     if now - last_autoreply.get(chat_id, 0) < AUTOREPLY_COOLDOWN:
         return
     last_autoreply[chat_id] = now
+    resting = dnd_active()
+    if resting:
+        dnd_seen_chats.add(chat_id)
+        state.stats["dnd_messages"] += 1
+        reply_text = choose_dnd_reply(chat_id, lang, friend)
+    else:
+        reply_text = choose_reply(chat_id, lang, friend, text)
     try:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=choose_reply(chat_id, lang, friend, text),
-            business_connection_id=msg.business_connection_id,
+        sent = await context.bot.send_message(
+            chat_id=chat_id, text=reply_text, business_connection_id=msg.business_connection_id
         )
+        queue_delete(msg.business_connection_id, chat_id, sent.message_id)
         state.stats["auto_replies"] += 1
     except Exception:
         logger.warning("តបសារ Business មិនបាន")
@@ -1144,6 +1308,94 @@ async def security_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         "៦. Privacy > Phone Number > ដាក់ Nobody។\n\n"
         "បើទទួលបាន code login ដែលអ្នកមិនបានស្នើ = មានគេកំពុងព្យាយាម។ កុំប្រាប់ code ហើយបើក 2FA ភ្លាម។"
     )
+
+
+@owner_only
+async def dnd_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/dnd on [រយៈពេល ឧ. 30m, 2h, 1d] | /dnd off | /dnd (មើលស្ថានភាព)"""
+    args = context.args or []
+    sub = (args[0].lower() if args else "")
+
+    if sub == "off":
+        was_on = state.dnd_enabled
+        state.dnd_enabled, state.dnd_until = False, 0.0
+        state.save()
+        if was_on and dnd_seen_chats:
+            await update.message.reply_text(
+                f"🌞 បានបិទការសម្រាកហើយ! មានសារចូលមកពី {len(dnd_seen_chats)} ទំនាក់ទំនង កំឡុងពេលសម្រាក "
+                f"({state.stats.get('dnd_messages', 0)} សារសរុប) ហើយ Bot បានឆ្លើយតបខ្លីៗជំនួសរួចហើយ។"
+            )
+            dnd_seen_chats.clear()
+        else:
+            await update.message.reply_text("🌞 បានបិទការសម្រាក។ Bot នឹងឆ្លើយតបធម្មតាវិញ។")
+        return
+
+    if sub == "on":
+        state.dnd_until = 0.0
+        if len(args) > 1:
+            m = DND_DURATION_RE.match(args[1].strip())
+            if not m:
+                await update.message.reply_text("ប្រើ: /dnd on [រយៈពេល ឧ. 30m, 2h, 1d] — ឬ /dnd on ទទេ ដើម្បីបិទដោយដៃ")
+                return
+            seconds = int(m.group(1)) * DND_UNITS[m.group(2).lower()]
+            state.dnd_until = time.time() + seconds
+        state.dnd_enabled = True
+        dnd_seen_chats.clear()
+        state.stats["dnd_messages"] = 0
+        state.save()
+        until_txt = f" រហូតដល់ម៉ោង {time.strftime('%H:%M %d/%m', time.localtime(state.dnd_until))}" if state.dnd_until else " (រហូតដល់អ្នកបិទដោយដៃ /dnd off)"
+        await update.message.reply_text(
+            f"🌙 បានបើកការសម្រាកហើយ{until_txt}។\n"
+            "ក្នុងពេលនេះ Bot នឹងឆ្លើយតបខ្លីៗថាអ្នកកំពុងសម្រាក ហើយនឹងមិនជូនដំណឹងញឹកញាប់ដល់អ្នកទេ "
+            "(ប៉ុន្តែ link គ្រោះថ្នាក់ធ្ងន់ធ្ងរនៅតែជូនដំណឹងភ្លាម ដើម្បីសុវត្ថិភាពគណនីអ្នក)។\n\n"
+            "⚠️ សូមចំណាំ៖ Bot នេះគ្រប់គ្រងបានតែសារតាម Telegram Business ប៉ុណ្ណោះ។ "
+            "Telegram Bot API មិនអាចទប់ការ Call (សំឡេង/វីដេអូ) ឬសារធម្មតាផ្ញើផ្ទាល់ (មិនមែនសារ Business) បានទេ។ "
+            "ដើម្បីទប់ Call ផងដែរ សូមទៅ Telegram Settings > Privacy and Security > Calls ហើយកំណត់ជា "
+            "«Nobody» ឬ «My Contacts» ផ្ទាល់ខ្លួនអ្នក។"
+        )
+        return
+
+    status = (
+        f"🌙 កំពុងសម្រាក (ផុតកំណត់ {time.strftime('%H:%M %d/%m', time.localtime(state.dnd_until))})"
+        if dnd_active() and state.dnd_until
+        else ("🌙 កំពុងសម្រាក (មិនកំណត់ពេល)" if dnd_active() else "🌞 មិនកំពុងសម្រាក")
+    )
+    await update.message.reply_text(
+        f"{status}\n\nប្រើ:\n/dnd on — បើកការសម្រាក (ត្រូវបិទដោយដៃ)\n"
+        "/dnd on 2h — បើកការសម្រាករយៈពេល 2 ម៉ោង (បិទដោយស្វ័យប្រវត្តិ)\n/dnd off — បិទការសម្រាក"
+    )
+
+
+@owner_only
+async def autodelete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/autodelete — មើលស្ថានភាព | /autodelete off | /autodelete <ម៉ោង>"""
+    args = context.args or []
+    if not args:
+        pending = len(state.pending_deletes)
+        support = "✅" if _delete_support else ("❌ (ឆែកមិនទាន់ ឬគ្មានក្នុង library)" if _delete_support is None else "❌")
+        await update.message.reply_text(
+            f"🗑 លុបសារស្វ័យប្រវត្តិ: {'បើក ' + str(state.auto_delete_hours) + ' ម៉ោង' if state.auto_delete_hours > 0 else 'បិទ'}\n"
+            f"វិសាលភាព (AUTO_DELETE_SCOPE): {AUTO_DELETE_SCOPE}\n"
+            f"កំពុងរង់ចាំលុប: {pending} សារ\n"
+            f"គាំទ្រដោយ library: {support}\n\n"
+            "ប្រើ: /autodelete <ម៉ោង> (ឧ. 24) ឬ /autodelete off"
+        )
+        return
+    if args[0].lower() == "off":
+        state.auto_delete_hours = 0
+        state.save()
+        await update.message.reply_text("🗑 បានបិទការលុបសារស្វ័យប្រវត្តិ។")
+        return
+    try:
+        hours = float(args[0])
+        if hours <= 0:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("ប្រើ: /autodelete <ម៉ោង> (ឧ. 24) ឬ /autodelete off")
+        return
+    state.auto_delete_hours = hours
+    state.save()
+    await update.message.reply_text(f"🗑 សារថ្មីៗនឹងត្រូវលុបក្រោយ {hours} ម៉ោង ដោយស្វ័យប្រវត្តិ។")
 
 
 # ───────────────────────────── Group scanning (ជម្រើស) ─────────────────────────────
@@ -1197,6 +1449,8 @@ def main() -> None:
     app.add_handler(CommandHandler("deny", deny_command))
     app.add_handler(CommandHandler("allowed", allowed_command))
     app.add_handler(CommandHandler("security", security_command))
+    app.add_handler(CommandHandler("dnd", dnd_command))
+    app.add_handler(CommandHandler("autodelete", autodelete_command))
 
     app.add_handler(BusinessConnectionHandler(on_business_connection))
     app.add_handler(
@@ -1219,6 +1473,14 @@ def main() -> None:
             )
         )
     app.add_error_handler(error_handler)
+
+    if app.job_queue is not None:
+        app.job_queue.run_repeating(sweep_pending_deletes, interval=AUTO_DELETE_SWEEP_SECONDS, first=15)
+    else:
+        logger.warning(
+            "JobQueue មិនមានទេ — មុខងារលុបសារស្វ័យប្រវត្តិនឹងមិនដំណើរការទេ។ "
+            "សូម pip install \"python-telegram-bot[job-queue]\" ។"
+        )
 
     logger.info("%s (%s) កំពុងដំណើរការ...", BOT_NAME, BOT_USERNAME)
     # ទទួលតែ update ដែលត្រូវការ (least privilege) ជំនួស ALL_TYPES
