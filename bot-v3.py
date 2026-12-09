@@ -1,15 +1,19 @@
 """
-Koval Bot v4 — Telegram Business auto-reply + សុវត្ថិភាព + Link Scanner
+Koval Bot v8 — Business auto-reply ច្រើនភាសា (ហៅឈ្មោះពេញ) + សុវត្ថិភាព + Link Scanner ស្វ័យប្រវត្តិ
++ ព័ត៌មានអ្នកផ្ញើ + ការពារសិទ្ធិប្រើ Bot (ត្រូវមានការអនុញ្ញាតពីម្ចាស់)
 
 Environment Variables:
   BOT_TOKEN            (ចាំបាច់)  token ពី @BotFather
   OWNER_ID             (ចាំបាច់)  Telegram user ID របស់ម្ចាស់ (ប្រើ @userinfobot ដើម្បីដឹង)
-  ALLOWED_USER_IDS     (ជម្រើស)   ID ផ្សេងទៀតដែលអនុញ្ញាតឱ្យភ្ជាប់ Business, ចែកដោយ comma
+  ALLOWED_USER_IDS     (ជម្រើស)   ID ដែលអនុញ្ញាតជាអចិន្ត្រៃយ៍ (ភ្ជាប់ Business + ប្រើ Bot), ចែកដោយ comma
+                        (ម្ចាស់ក៏អាចបន្ថែម/ដកអ្នកប្រើពេល Bot កំពុងរត់ ដោយប្រើ /allow និង /deny)
   BOT_NAME, BOT_USERNAME
   SAFE_BROWSING_KEY    (ជម្រើស)   Google Safe Browsing API key
   VT_API_KEY           (ជម្រើស)   VirusTotal API key
   PUBLIC_SCAN          true/false  អនុញ្ញាតឱ្យអ្នកផ្សេងប្រើ /scan (លំនាំដើម false)
-  ENABLE_GROUP_SCAN    true/false  scan link ក្នុង Group (លំនាំដើម false)
+  ENABLE_GROUP_SCAN    true/false  scan link ក្នុង Group (លំនាំដើម true)
+  ALERT_SAFE_LINKS     true/false  ជូនដំណឹងម្ចាស់ទោះ link សុវត្ថិភាព (លំនាំដើម false)
+  DEFAULT_LANG         ភាសាបម្រុង km/en/th/vi/lo/zh/ja/ko/ru/id (លំនាំដើម km)
   DELETE_DANGEROUS     true/false  លុបសារ link គ្រោះថ្នាក់ក្នុង Group (ត្រូវការ admin right)
   AUTOREPLY_COOLDOWN   វិនាទី រវាងការតបស្វ័យប្រវត្តិក្នុង chat តែមួយ (លំនាំដើម 300)
   RATE_LIMIT_MAX / RATE_LIMIT_WINDOW  (លំនាំដើម 6 សារ / 20 វិនាទី)
@@ -24,6 +28,7 @@ import ipaddress
 import json
 import logging
 import os
+import random
 import re
 import socket
 import time
@@ -72,7 +77,8 @@ ALLOWED_USER_IDS = _id_set(os.environ.get("ALLOWED_USER_IDS", "")) | ({OWNER_ID}
 SAFE_BROWSING_KEY = os.environ.get("SAFE_BROWSING_KEY", "")
 VT_API_KEY = os.environ.get("VT_API_KEY", "")
 PUBLIC_SCAN = _bool("PUBLIC_SCAN")
-ENABLE_GROUP_SCAN = _bool("ENABLE_GROUP_SCAN")
+ENABLE_GROUP_SCAN = _bool("ENABLE_GROUP_SCAN", True)
+ALERT_SAFE_LINKS = _bool("ALERT_SAFE_LINKS")
 DELETE_DANGEROUS = _bool("DELETE_DANGEROUS")
 LOG_MESSAGE_CONTENT = _bool("LOG_MESSAGE_CONTENT")
 
@@ -119,6 +125,7 @@ class State:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.blocked: set[int] = set()
+        self.allowed: set[int] = set()  # អ្នកប្រើដែលម្ចាស់បានអនុញ្ញាតដោយដៃ (/allow)
         self.stats: dict[str, int] = defaultdict(int)
         self.conn_owner: dict[str, int] = {}  # business_connection_id -> owner user id
         self._load()
@@ -127,6 +134,7 @@ class State:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             self.blocked = {int(x) for x in data.get("blocked", [])}
+            self.allowed = {int(x) for x in data.get("allowed", [])}
             self.stats.update({k: int(v) for k, v in data.get("stats", {}).items()})
         except FileNotFoundError:
             pass
@@ -138,7 +146,10 @@ class State:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(
-                json.dumps({"blocked": sorted(self.blocked), "stats": self.stats}, ensure_ascii=False),
+                json.dumps(
+                    {"blocked": sorted(self.blocked), "allowed": sorted(self.allowed), "stats": self.stats},
+                    ensure_ascii=False,
+                ),
                 encoding="utf-8",
             )
             os.replace(tmp, self.path)  # atomic write
@@ -498,8 +509,24 @@ def format_verdict(v: Verdict) -> str:
 
 
 def safe_name(user) -> str:
-    name = (user.first_name if user and user.first_name else "គ្នាយើង")
-    return re.sub(r"[\x00-\x1f\u202a-\u202e\u2066-\u2069]", "", name)[:30] or "គ្នាយើង"
+    """ឈ្មោះពេញ (first + last) សម្រាប់ហៅនៅក្នុងការតបសារ។"""
+    name = (getattr(user, "full_name", None) or (user.first_name if user else None) or "គ្នាយើង")
+    return re.sub(r"[\x00-\x1f\u202a-\u202e\u2066-\u2069]", "", name).strip()[:50] or "គ្នាយើង"
+
+
+def user_profile_line(user) -> str:
+    """ព័ត៌មានដែល Telegram Bot API ផ្តល់ពិតប្រាកដអំពីអ្នកផ្ញើ (គ្មាន IP/device/app version ទេ —
+    Telegram មិនបញ្ជូនវាមក Bot ឡើយ ព្រោះជាការរចនាដើម្បីការពារភាពឯកជន)។"""
+    if not user:
+        return "👤 មិនស្គាល់អ្នកផ្ញើ"
+    uname = f"@{html.escape(user.username)}" if user.username else "(គ្មាន username)"
+    full = html.escape(re.sub(r"[\x00-\x1f\u202a-\u202e\u2066-\u2069]", "", user.full_name or "-"))
+    lang = (user.language_code or "-")
+    premium = "✅" if getattr(user, "is_premium", False) else "—"
+    return (
+        f"👤 {full} {uname}\n"
+        f"🆔 ID: <code>{user.id}</code> | Lang: <code>{html.escape(lang)}</code> | Premium: {premium}"
+    )
 
 
 def owner_only(fn):
@@ -508,6 +535,47 @@ def owner_only(fn):
         user, chat = update.effective_user, update.effective_chat
         if not OWNER_ID or not user or user.id != OWNER_ID or not chat or chat.type != "private":
             return  # ស្ងាត់ — មិនបង្ហាញថាមាន command នេះ
+        return await fn(update, context)
+
+    return wrapper
+
+
+def is_authorized(user_id: int) -> bool:
+    return user_id == OWNER_ID or user_id in ALLOWED_USER_IDS or user_id in state.allowed
+
+
+async def request_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """ពេលមានអ្នកគ្មានសិទ្ធិ ព្យាយាមប្រើ Bot: ប្រាប់គាត់ម្តង ហើយជូនដំណឹងម្ចាស់ម្តងក្នុងមួយថ្ងៃ (កុំ spam)។"""
+    user = update.effective_user
+    if not user:
+        return
+    if update.message:
+        try:
+            await update.message.reply_text(
+                "🔒 Bot នេះត្រូវការការអនុញ្ញាតពីម្ចាស់ទើបប្រើបាន។\n"
+                "សំណើរបស់អ្នកត្រូវបានផ្ញើទៅម្ចាស់ សូមរង់ចាំ។"
+            )
+        except Exception:
+            pass
+    if OWNER_ID:
+        await notify(
+            context, OWNER_ID,
+            f"{user_profile_line(user)}\n\n"
+            "🙋 បានព្យាយាមប្រើ Bot ដោយមិនទាន់មានសិទ្ធិ។\n"
+            f"អនុញ្ញាត៖ <code>/allow {user.id}</code>",
+            key=("access_request", user.id),
+            cooldown=86400,
+        )
+
+
+def authorized_only(fn):
+    """ដាក់លើ command/handler ណាមួយ ដើម្បីកំណត់ឱ្យប្រើបានតែអ្នកក្នុងបញ្ជីអនុញ្ញាត (OWNER_ID, ALLOWED_USER_IDS, state.allowed)។"""
+    @wraps(fn)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        user = update.effective_user
+        if not user or not is_authorized(user.id):
+            await request_access(update, context)
+            return
         return await fn(update, context)
 
     return wrapper
@@ -543,6 +611,7 @@ async def get_connection_owner(context: ContextTypes.DEFAULT_TYPE, conn_id: str 
 # ───────────────────────────── Public commands ─────────────────────────────
 
 
+@authorized_only
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(
@@ -551,6 +620,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
 
 
+@authorized_only
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
@@ -565,7 +635,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         text += (
             "\n\nពាក្យបញ្ជាម្ចាស់៖\n"
             "/status — ស្ថានភាព\n/block <chat_id> — ទប់ស្កាត់\n"
-            "/unblock <chat_id> — ដោះចេញ\n/blocked — បញ្ជីទប់ស្កាត់"
+            "/unblock <chat_id> — ដោះចេញ\n/blocked — បញ្ជីទប់ស្កាត់\n"
+            "/allow <id> — អនុញ្ញាតអ្នកប្រើថ្មី\n/deny <id> — ដកសិទ្ធិ\n/allowed — បញ្ជីអ្នកដែលអនុញ្ញាត\n"
+            "/security — ណែនាំការពារគណនី"
         )
     await update.message.reply_text(text)
 
@@ -574,7 +646,8 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     msg, user = update.message, update.effective_user
     if not msg or not user:
         return
-    if user.id != OWNER_ID and not PUBLIC_SCAN:
+    if not is_authorized(user.id) and not PUBLIC_SCAN:
+        await request_access(update, context)
         return
     if not scan_limiter.allow(user.id):
         await msg.reply_text("⏳ សូមរង់ចាំបន្តិច មុនស្កេនម្តងទៀត។")
@@ -590,12 +663,15 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def private_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ផ្ញើ link ដោយផ្ទាល់មក Bot → scan ភ្លាម (ម្ចាស់ ឬ PUBLIC_SCAN)។"""
+    """ផ្ញើ link ដោយផ្ទាល់មក Bot → scan ភ្លាម (អ្នកដែលមានសិទ្ធិ ឬ PUBLIC_SCAN)។"""
     msg, user = update.message, update.effective_user
-    if not msg or not user or (user.id != OWNER_ID and not PUBLIC_SCAN):
+    if not msg or not user:
         return
     refs = extract_links(msg)
     if not refs:
+        return
+    if not is_authorized(user.id) and not PUBLIC_SCAN:
+        await request_access(update, context)
         return
     if not scan_limiter.allow(user.id):
         await msg.reply_text("⏳ សូមរង់ចាំបន្តិច មុនស្កេនម្តងទៀត។")
@@ -658,6 +734,49 @@ async def blocked_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await update.message.reply_text("🚫 បញ្ជីទប់ស្កាត់:\n" + ("\n".join(map(str, ids)) if ids else "(ទទេ)"))
 
 
+def _parse_user_id(context: ContextTypes.DEFAULT_TYPE) -> int | None:
+    try:
+        return int(context.args[0])
+    except (IndexError, ValueError):
+        return None
+
+
+@owner_only
+async def allow_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """ម្ចាស់អនុញ្ញាតអ្នកប្រើថ្មីឱ្យហៅ Bot បាន (ចម្លង ID ពីសារជូនដំណឹងដែល Bot ផ្ញើពេលគេព្យាយាមប្រើ)។"""
+    uid = _parse_user_id(context)
+    if uid is None:
+        await update.message.reply_text("ប្រើ: /allow <user_id>")
+        return
+    state.allowed.add(uid)
+    state.blocked.discard(uid)
+    state.save()
+    await update.message.reply_text(f"✅ បានអនុញ្ញាត {uid} ឱ្យប្រើ Bot ហើយ។")
+    try:
+        await context.bot.send_message(uid, "✅ ម្ចាស់បានអនុញ្ញាតឱ្យអ្នកប្រើ Bot នេះហើយ។ សាកល្បង /start វិញបាន។")
+    except Exception:
+        pass
+
+
+@owner_only
+async def deny_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = _parse_user_id(context)
+    if uid is None:
+        await update.message.reply_text("ប្រើ: /deny <user_id>")
+        return
+    state.allowed.discard(uid)
+    state.save()
+    await update.message.reply_text(f"🚫 បានដកសិទ្ធិ {uid}")
+
+
+@owner_only
+async def allowed_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ids = sorted(ALLOWED_USER_IDS | state.allowed)
+    await update.message.reply_text(
+        "✅ បញ្ជីអ្នកដែលមានសិទ្ធិប្រើ Bot:\n" + ("\n".join(map(str, ids)) if ids else "(ទទេ)")
+    )
+
+
 # ───────────────────────────── Business handlers ─────────────────────────────
 
 
@@ -674,51 +793,301 @@ async def on_business_connection(update: Update, context: ContextTypes.DEFAULT_T
     if not authorized and OWNER_ID:
         await notify(
             context, OWNER_ID,
-            f"⚠️ មានគណនី <b>{html.escape(conn.user.full_name)}</b> (<code>{conn.user.id}</code>) "
+            f"{user_profile_line(conn.user)}\n\n"
+            f"⚠️ គណនីខាងលើ "
             "ព្យាយាមភ្ជាប់ Bot នេះ ប៉ុន្តែមិនមានសិទ្ធិ — Bot នឹងមិនឆ្លើយតបឡើយ។",
             key=("conn", conn.user.id),
         )
 
 
-def pick_reply(friend: str, text: str) -> str:
+# ───────────────────────────── ច្រើនភាសា (i18n) ─────────────────────────────
+
+SUPPORTED_LANGS = {"km", "en", "th", "vi", "lo", "zh", "ja", "ko", "ru", "id"}
+DEFAULT_LANG = os.environ.get("DEFAULT_LANG", "km").lower()
+if DEFAULT_LANG not in SUPPORTED_LANGS:
+    DEFAULT_LANG = "km"
+
+LANG_CODE_MAP = {"km": "km", "en": "en", "th": "th", "vi": "vi", "lo": "lo", "zh": "zh",
+                 "ja": "ja", "ko": "ko", "ru": "ru", "id": "id", "in": "id"}
+DIAL_CODES = {
+    "855": "km", "66": "th", "84": "vi", "856": "lo", "86": "zh", "852": "zh", "853": "zh",
+    "886": "zh", "81": "ja", "82": "ko", "7": "ru", "62": "id",
+    "1": "en", "44": "en", "61": "en", "65": "en", "63": "en", "60": "en", "91": "en",
+}
+VI_RE = re.compile(r"[đơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹă]")
+ID_WORDS = {"apa", "kabar", "terima", "kasih", "selamat", "saya", "kamu", "tidak", "aku",
+            "bagaimana", "halo", "makasih", "lagi", "dimana", "gimana"}
+
+REPLIES: dict[str, dict[str, list[str]]] = {
+    "km": {
+        "greet": [
+            "អេ {name}! មានការអីហ្នឹង? ឥឡូវរវល់បន្តិច ចាំបន្តិចទៀតតបវិញណា! 😎",
+            "សួស្តី {name}! ទើបឃើញសារ ឥឡូវជាប់ការបន្តិច តិចទៀតខ្ញុំទាក់ទងទៅវិញ 🙌",
+            "ហេ {name}~ មានអីអត់? ចាំបន្តិចណា ទំនេរភ្លាមតបភ្លាម ✌️",
+        ],
+        "where": [
+            "កំពុងរវល់ការងារបន្តិច {name} មានការអីសំខាន់ផ្ញើទុកមកសិន ចាំទំនេរឆែកមើលភ្លាម!",
+            "ឥឡូវនៅជាប់ដៃបន្តិចហើយ {name} សរសេរទុកមកសិនចុះ ចាំខ្ញុំតបពេលទំនេរ 📝",
+            "អត់ទាន់ទំនេរទេ {name} ចាំមួយភ្លែតណា ការអីប្រញាប់ប្រាប់មកបានតែម្តង ⏳",
+        ],
+        "plan": [
+            "ចាំមើលម៉ោងទំនេរសិន {name}! ផ្ញើទីតាំង ឬម៉ោងមកទុកសិន តិចទៀតតបវិញ។ ☕🍻",
+            "ស្តាប់ទៅល្អណា {name}! ទុកម៉ោង និងកន្លែងមកសិន ទំនេរភ្លាមខ្ញុំឆែកឱ្យ 😄",
+            "ចាប់អារម្មណ៍ហើយ {name} ប៉ុន្តែចាំមើលកាលវិភាគសិនមួយភ្លែតណា 🍜",
+        ],
+        "general": [
+            "អូខេ {name} បានឃើញសារហើយ! ឥឡូវកំពុងជាប់ដៃបន្តិច ចាំទំនេរតបទៅវិញណា។ 👍",
+            "បានទទួលហើយ {name}! ចាំខ្ញុំបើកអានឱ្យច្បាស់ រួចតបទៅវិញណា 📩",
+            "ទទួលបានសាររួចហើយ {name} សូមរង់ចាំបន្តិច តិចទៀតខ្ញុំត្រឡប់មកវិញ 🙏",
+        ],
+        "media": [
+            "បានទទួលហើយ {name}! ចាំទំនេរបន្តិចបើកមើលណា។ 👀",
+            "អរគុណដែលផ្ញើមក {name}! ចាំខ្ញុំបើកមើលពេលទំនេរ 📎",
+            "ឃើញហើយ {name}~ ចាំមួយភ្លែតខ្ញុំបើកមើល 😊",
+        ],
+    },
+    "en": {
+        "greet": ["Hey {name}! I'm a bit busy right now, will get back to you shortly 😎",
+                  "Hi {name}! Just saw your message — give me a moment and I'll reply 🙌"],
+        "busy": ["Got your message, {name}! I'm tied up for a bit, I'll reply as soon as I'm free 👍",
+                 "Thanks {name}, I'll read this properly and get back to you soon 📩"],
+        "plan": ["Sounds good {name}! Send me the time and place and I'll check my schedule ☕",
+                 "Nice idea {name}! Let me check what my day looks like and I'll confirm 😄"],
+        "media": ["Received, {name}! I'll take a look when I'm free 👀",
+                  "Thanks for sending that, {name} — I'll check it shortly 📎"],
+    },
+    "th": {
+        "greet": ["หวัดดี {name}! ตอนนี้ติดงานนิดหน่อย เดี๋ยวตอบกลับนะ 😎",
+                  "สวัสดี {name}! เห็นข้อความแล้ว รอแป๊บนึงนะ เดี๋ยวตอบ 🙌"],
+        "busy": ["ได้รับข้อความแล้วนะ {name} ตอนนี้ยังไม่ว่าง ว่างแล้วจะตอบทันที 👍",
+                 "ขอบคุณนะ {name} เดี๋ยวขออ่านดีๆ แล้วตอบกลับนะ 📩"],
+        "plan": ["ฟังดูดีเลย {name}! ส่งเวลากับสถานที่มาก่อนนะ เดี๋ยวเช็กตารางแล้วบอก ☕",
+                 "ไอเดียดีนะ {name} ขอดูเวลาว่างก่อน เดี๋ยวยืนยันให้ 😄"],
+        "media": ["ได้รับแล้วนะ {name}! ว่างแล้วจะเปิดดู 👀",
+                  "ขอบคุณที่ส่งมานะ {name} เดี๋ยวขอเปิดดูก่อน 📎"],
+    },
+    "vi": {
+        "greet": ["Chào {name}! Mình đang hơi bận, lát nữa mình trả lời nhé 😎",
+                  "Hi {name}! Mình thấy tin nhắn rồi, đợi mình chút nhé 🙌"],
+        "busy": ["Mình nhận được tin nhắn rồi {name}, đang bận chút, rảnh mình trả lời ngay 👍",
+                 "Cảm ơn {name}, để mình đọc kỹ rồi phản hồi sớm nhé 📩"],
+        "plan": ["Nghe hay đó {name}! Gửi mình thời gian và địa điểm, mình xem lịch rồi báo nhé ☕",
+                 "Ý hay đó {name}! Để mình xem lịch rồi xác nhận nhé 😄"],
+        "media": ["Mình nhận được rồi {name}! Rảnh mình sẽ xem nhé 👀",
+                  "Cảm ơn bạn đã gửi {name}, lát mình mở xem nhé 📎"],
+    },
+    "lo": {
+        "greet": ["ສະບາຍດີ {name}! ດຽວນີ້ຕິດວຽກໜ້ອຍໜຶ່ງ ເດີ່ວຕອບກັບເດີ 😎",
+                  "ສະບາຍດີ {name}! ເຫັນຂໍ້ຄວາມແລ້ວ ລໍຖ້າແດ່ເດີ ເດີ່ວຕອບ 🙌"],
+        "busy": ["ໄດ້ຮັບຂໍ້ຄວາມແລ້ວເດີ {name} ດຽວນີ້ຍັງບໍ່ຫວ່າງ ຫວ່າງແລ້ວຈະຕອບທັນທີ 👍",
+                 "ຂອບໃຈເດີ {name} ເດີ່ວຂໍອ່ານດີໆ ແລ້ວຕອບກັບເດີ 📩"],
+        "plan": ["ຟັງແລ້ວດີເດີ {name}! ສົ່ງເວລາ ແລະ ສະຖານທີ່ມາກ່ອນ ເດີ່ວກວດຕາຕະລາງແລ້ວບອກ ☕",
+                 "ຄວາມຄິດດີເດີ {name} ຂໍເບິ່ງເວລາຫວ່າງກ່ອນ ເດີ່ວຢືນຢັນໃຫ້ 😄"],
+        "media": ["ໄດ້ຮັບແລ້ວເດີ {name}! ຫວ່າງແລ້ວຈະເປີດເບິ່ງ 👀",
+                  "ຂອບໃຈທີ່ສົ່ງມາເດີ {name} ເດີ່ວຂໍເປີດເບິ່ງກ່ອນ 📎"],
+    },
+    "zh": {
+        "greet": ["嗨 {name}！我现在有点忙，稍后回复你 😎",
+                  "你好 {name}！消息我看到了，稍等一下我就回 🙌"],
+        "busy": ["收到消息了 {name}，我现在手上有事，有空马上回复 👍",
+                 "谢谢 {name}，我先仔细看看，很快回复你 📩"],
+        "plan": ["听起来不错 {name}！先把时间和地点发我，我看看日程再告诉你 ☕",
+                 "好主意 {name}！我看一下时间安排，稍后确认 😄"],
+        "media": ["收到了 {name}！有空我就打开看 👀", "谢谢发来 {name}，我稍后查看 📎"],
+    },
+    "ja": {
+        "greet": ["やあ {name}！今ちょっと忙しいので、あとで返信するね 😎",
+                  "こんにちは {name}！メッセージ見たよ。少し待ってね、すぐ返信するよ 🙌"],
+        "busy": ["メッセージ受け取ったよ {name}。今手が離せないので、空いたらすぐ返すね 👍",
+                 "ありがとう {name}、ちゃんと読んでから返信するね 📩"],
+        "plan": ["いいね {name}！時間と場所を送ってくれたら、予定を確認するよ ☕",
+                 "いい案だね {name}！予定を見てから連絡するね 😄"],
+        "media": ["受け取ったよ {name}！空いたら見るね 👀", "送ってくれてありがとう {name}、あとで確認するね 📎"],
+    },
+    "ko": {
+        "greet": ["안녕 {name}! 지금 좀 바빠서 조금 이따가 답장할게 😎",
+                  "안녕하세요 {name}! 메시지 봤어요. 잠시만 기다려 주세요, 곧 답할게요 🙌"],
+        "busy": ["메시지 받았어 {name}, 지금은 바쁘지만 시간 나면 바로 답장할게 👍",
+                 "고마워 {name}, 제대로 읽어보고 곧 답장할게 📩"],
+        "plan": ["좋은데 {name}! 시간이랑 장소 보내주면 일정 확인해볼게 ☕",
+                 "좋은 생각이야 {name}! 일정 확인하고 알려줄게 😄"],
+        "media": ["받았어 {name}! 시간 나면 열어볼게 👀", "보내줘서 고마워 {name}, 이따가 확인할게 📎"],
+    },
+    "ru": {
+        "greet": ["Привет, {name}! Сейчас немного занят, скоро отвечу 😎",
+                  "Здравствуй, {name}! Сообщение увидел, подожди чуть-чуть, отвечу 🙌"],
+        "busy": ["Получил сообщение, {name}. Сейчас занят, освобожусь — сразу отвечу 👍",
+                 "Спасибо, {name}, прочту внимательно и скоро отвечу 📩"],
+        "plan": ["Звучит здорово, {name}! Пришли время и место, я проверю расписание ☕",
+                 "Хорошая идея, {name}! Посмотрю свой график и подтвержу 😄"],
+        "media": ["Получил, {name}! Посмотрю, как освобожусь 👀", "Спасибо, что прислал, {name}, скоро посмотрю 📎"],
+    },
+    "id": {
+        "greet": ["Halo {name}! Aku lagi agak sibuk, nanti aku balas ya 😎",
+                  "Hai {name}! Pesanmu sudah kulihat, tunggu sebentar ya 🙌"],
+        "busy": ["Pesanmu sudah masuk, {name}. Aku lagi sibuk, begitu senggang langsung kubalas 👍",
+                 "Makasih {name}, nanti kubaca dulu dan segera kubalas 📩"],
+        "plan": ["Kedengarannya seru, {name}! Kirim waktu dan tempatnya dulu, nanti kucek jadwalku ☕",
+                 "Ide bagus, {name}! Kucek jadwal dulu ya, nanti kukonfirmasi 😄"],
+        "media": ["Sudah kuterima, {name}! Nanti kulihat kalau sudah senggang 👀",
+                  "Makasih sudah mengirim, {name}, sebentar lagi kulihat 📎"],
+    },
+}
+CAT_FALLBACK = {"where": "busy", "general": "busy"}
+
+GREET_LATIN = {"hello", "hi", "hey", "bro", "halo", "hai", "sawasdee", "sabaidee", "yo"}
+GREET_OTHER = ("សួស្តី", "អាឡូ", "ហេឡូ", "ប្រូ", "ពួកម៉ាក", "สวัสดี", "หวัดดี", "xin chào", "chào",
+               "你好", "您好", "哈喽", "嗨", "こんにちは", "やあ", "もしもし", "안녕", "привет",
+               "здравствуй", "ສະບາຍດີ")
+WHERE_LATIN = {"where", "dimana"}
+WHERE_OTHER = ("នៅណា", "ធ្វើអី", "រវល់អត់", "อยู่ไหน", "ทำอะไร", "ở đâu", "đang làm gì", "在哪", "在干嘛",
+               "在做什么", "どこ", "何してる", "어디", "뭐해", "где", "что делаешь", "lagi apa", "ຢູ່ໃສ")
+PLAN_LATIN = {"coffee", "lunch", "dinner", "hangout", "ngopi", "makan"}
+PLAN_OTHER = ("ផឹក", "កាហ្វេ", "បាយ", "ដើរលេង", "ជុំគ្នា", "กาแฟ", "กินข้าว", "ไปเที่ยว", "cà phê",
+              "ăn cơm", "đi chơi", "咖啡", "吃饭", "出去玩", "コーヒー", "ご飯", "遊び", "커피", "밥",
+              "놀러", "кофе", "поесть", "погулять", "ກາເຟ")
+
+chat_lang: dict[int, str] = {}  # ចងចាំភាសាចុងក្រោយរបស់ chat នីមួយៗ
+_last_choice: dict[tuple, list[int]] = {}
+
+
+def lang_from_phone(phone: str) -> str | None:
+    digits = re.sub(r"\D", "", phone).lstrip("0") if phone.startswith("00") else re.sub(r"\D", "", phone)
+    for n in (3, 2, 1):
+        if digits[:n] in DIAL_CODES:
+            return DIAL_CODES[digits[:n]]
+    return None
+
+
+def detect_lang_from_text(text: str) -> str | None:
+    counts: dict[str, int] = defaultdict(int)
+    for ch in text[:500]:
+        cp = ord(ch)
+        if 0x1780 <= cp <= 0x17FF or 0x19E0 <= cp <= 0x19FF:
+            counts["km"] += 1
+        elif 0x0E00 <= cp <= 0x0E7F:
+            counts["th"] += 1
+        elif 0x0E80 <= cp <= 0x0EFF:
+            counts["lo"] += 1
+        elif 0xAC00 <= cp <= 0xD7AF or 0x1100 <= cp <= 0x11FF:
+            counts["ko"] += 1
+        elif 0x3040 <= cp <= 0x30FF:
+            counts["ja"] += 1
+        elif 0x4E00 <= cp <= 0x9FFF:
+            counts["han"] += 1
+        elif 0x0400 <= cp <= 0x04FF:
+            counts["ru"] += 1
+    if counts:
+        if counts.get("ja"):
+            return "ja"
+        top = max(counts, key=counts.get)
+        return "zh" if top == "han" else top
+    low = text.lower()
+    if VI_RE.search(low):
+        return "vi"
+    if len(set(re.findall(r"[a-z]+", low)) & ID_WORDS) >= 1:
+        return "id"
+    return None
+
+
+def resolve_lang(chat_id: int, user, text: str, contact_phone: str | None = None) -> str:
+    """លំដាប់: លេខទូរស័ព្ទ contact → អក្សរក្នុងសារ → ភាសាដែលចងចាំ → ភាសា app Telegram → DEFAULT_LANG។"""
+    lang = (lang_from_phone(contact_phone) if contact_phone else None) or detect_lang_from_text(text)
+    if lang:
+        if len(chat_lang) > 2000:
+            chat_lang.clear()
+        chat_lang[chat_id] = lang
+        return lang
+    code = (getattr(user, "language_code", None) or "").lower().split("-")[0]
+    return chat_lang.get(chat_id) or LANG_CODE_MAP.get(code) or DEFAULT_LANG
+
+
+def classify(text: str) -> str:
     t = text.lower()
-    if any(w in t for w in ["សួស្តី", "hello", "hi", "អាឡូ", "ហេឡូ", "ប្រូ", "bro", "ពួកម៉ាក"]):
-        return f"អេ {friend}! មានការអីហ្នឹង? ឥឡូវរវល់បន្តិច ចាំបន្តិចទៀតតបវិញណា! 😎"
-    if any(w in t for w in ["នៅណា", "ធ្វើអី", "where", "រវល់អត់"]):
-        return f"កំពុងរវល់ការងារបន្តិច {friend} មានការអីសំខាន់ផ្ញើទុកមកសិន ចាំទំនេរឆែកមើលភ្លាម!"
-    if any(w in t for w in ["ផឹក", "កាហ្វេ", "បាយ", "ដើរលេង", "ជុំគ្នា", "coffee"]):
-        return f"ចាំមើលម៉ោងទំនេរសិន {friend}! ផ្ញើទីតាំង ឬម៉ោងមកទុកសិន តិចទៀតតបវិញ។ ☕🍻"
-    return f"អូខេ {friend} បានឃើញសារហើយ! ឥឡូវកំពុងជាប់ដៃបន្តិច ចាំទំនេរតបទៅវិញណា។ 👍"
+    tokens = set(re.findall(r"\w+", t))
+    if tokens & GREET_LATIN or any(w in t for w in GREET_OTHER):
+        return "greet"
+    if tokens & WHERE_LATIN or any(w in t for w in WHERE_OTHER):
+        return "where"
+    if tokens & PLAN_LATIN or any(w in t for w in PLAN_OTHER):
+        return "plan"
+    return "general"
+
+
+def choose_reply(chat_id: int, lang: str, name: str, text: str) -> str:
+    cat = classify(text) if text else "media"
+    pools = REPLIES.get(lang) or REPLIES["en"]
+    pool = pools.get(cat) or pools.get(CAT_FALLBACK.get(cat, "")) or REPLIES["en"]["busy"]
+    key = (chat_id, lang, cat)
+    recent = _last_choice.get(key, [])[-(len(pool) - 1):] if len(pool) > 1 else []
+    options = [i for i in range(len(pool)) if i not in recent] or list(range(len(pool)))
+    idx = random.choice(options)  # មិនយកពាក្យដែលទើបប្រើហើយ
+    if len(_last_choice) > 5000:
+        _last_choice.clear()
+    _last_choice[key] = (_last_choice.get(key, []) + [idx])[-2:]
+    return pool[idx].format(name=name)
+
+
+async def authorize_business(context: ContextTypes.DEFAULT_TYPE, msg) -> int | None:
+    """ត្រឡប់ owner_id ប្រសិនបើសារនេះអាចដំណើរការបាន។"""
+    if not msg or not msg.from_user:
+        return None
+    owner_id = await get_connection_owner(context, msg.business_connection_id)
+    if owner_id is None or not is_authorized(owner_id):
+        return None  # អ្នកណាក៏អាចភ្ជាប់ Bot សាធារណៈបាន → ទុកចិត្តតែអ្នកមានសិទ្ធិ (env ឬ /allow)
+    if msg.from_user.id == owner_id or msg.from_user.is_bot:
+        return None  # មិនតបសាររបស់ម្ចាស់ ឬ Bot ផ្សេង
+    if msg.chat.id in state.blocked or msg.from_user.id in state.blocked:
+        return None
+    return owner_id
+
+
+async def rate_ok(context: ContextTypes.DEFAULT_TYPE, owner_id: int, msg) -> bool:
+    if chat_limiter.allow(msg.chat.id):
+        return True
+    state.stats["rate_limited"] += 1
+    await notify(
+        context, owner_id,
+        f"{user_profile_line(msg.from_user)}\n\n"
+        f"⚠️ chat <code>{msg.chat.id}</code> ផ្ញើសារញឹកញាប់ពេក។\n"
+        f"ទប់ស្កាត់៖ <code>/block {msg.chat.id}</code>",
+        key=("rate", msg.chat.id),
+    )
+    return False
+
+
+async def process_links(context: ContextTypes.DEFAULT_TYPE, msg, owner_id: int, friend: str,
+                        chat_id: int, edited: bool = False) -> bool:
+    """Scan link ស្វ័យប្រវត្តិ។ ត្រឡប់ True បើមាន link គួរឱ្យសង្ស័យ។"""
+    flagged = False
+    for ref in extract_links(msg):
+        v = await scan_link(ref)
+        head = "✏️ សារត្រូវបានកែ ហើយមាន link" if edited else "🔗 Link ក្នុងសារ"
+        if v.level != "safe":
+            flagged = True
+            await notify(
+                context, owner_id,
+                f"{user_profile_line(msg.from_user)}\n\n"
+                f"{head} (<code>{chat_id}</code>)\n\n{format_verdict(v)}\n\n"
+                f"ទប់ស្កាត់៖ <code>/block {chat_id}</code>",
+            )
+        elif ALERT_SAFE_LINKS:
+            await notify(
+                context, owner_id,
+                f"{user_profile_line(msg.from_user)}\n\n"
+                f"{head} (<code>{chat_id}</code>)\n\n{format_verdict(v)}",
+            )
+    return flagged
 
 
 async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.business_message
-    if not msg or not msg.from_user:
-        return
-
-    owner_id = await get_connection_owner(context, msg.business_connection_id)
-    # 1) មិនទុកចិត្តគណនីដែលមិនមានក្នុងបញ្ជីអនុញ្ញាត (អ្នកណាក៏អាចភ្ជាប់ Bot សាធារណៈបាន)
-    if owner_id is None or owner_id not in ALLOWED_USER_IDS:
-        return
-    # 2) មិនតបសាររបស់ម្ចាស់គណនីខ្លួនឯង ឬ Bot ផ្សេង (v3 ពិនិត្យតែ is_bot ដែលមិនគ្រប់គ្រាន់)
-    if msg.from_user.id == owner_id or msg.from_user.is_bot:
-        return
-    chat_id = msg.chat.id
-    # 3) Blocklist
-    if chat_id in state.blocked or msg.from_user.id in state.blocked:
-        return
-    # 4) Rate limit
-    if not chat_limiter.allow(chat_id):
-        state.stats["rate_limited"] += 1
-        await notify(
-            context, owner_id,
-            f"⚠️ <b>{html.escape(safe_name(msg.from_user))}</b> (<code>{chat_id}</code>) ផ្ញើសារញឹកញាប់ពេក។\n"
-            f"ទប់ស្កាត់៖ <code>/block {chat_id}</code>",
-            key=("rate", chat_id),
-        )
+    owner_id = await authorize_business(context, msg)
+    if owner_id is None or not await rate_ok(context, owner_id, msg):
         return
 
     state.stats["business_messages"] += 1
+    chat_id = msg.chat.id
     friend = safe_name(msg.from_user)
     text = (msg.text or msg.caption or "")[:MAX_TEXT_LEN].strip()
     if LOG_MESSAGE_CONTENT:
@@ -726,33 +1095,55 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
     else:
         logger.info("[%s] សារថ្មីពី chat %s (%d តួអក្សរ)", BOT_NAME, chat_id, len(text))
 
-    # 5) Scan link → ជូនដំណឹងម្ចាស់ (មិនឆ្លើយទៅមិត្តភក្តិ ព្រោះគណនីគាត់អាចត្រូវគេលួច)
-    flagged = False
-    for ref in extract_links(msg):
-        v = await scan_link(ref)
-        if v.level != "safe":
-            flagged = True
-            await notify(
-                context, owner_id,
-                f"🔗 Link ក្នុងសារពី <b>{html.escape(friend)}</b> (<code>{chat_id}</code>)\n\n{format_verdict(v)}\n\n"
-                f"ទប់ស្កាត់៖ <code>/block {chat_id}</code>",
-            )
-    if flagged:
-        return  # កុំតបស្វ័យប្រវត្តិទៅសារដែលមាន link គួរឱ្យសង្ស័យ
+    # Scan link ស្វ័យប្រវត្តិ → ជូនដំណឹងម្ចាស់ (មិនតបមិត្តភក្តិ ព្រោះគណនីគាត់អាចត្រូវគេលួច)
+    if await process_links(context, msg, owner_id, friend, chat_id):
+        return
 
-    # 6) តបស្វ័យប្រវត្តិ (មាន cooldown កុំឱ្យ spam, មិន echo សារ)
+    # ភាសា៖ លេខ contact (បើជារបស់គាត់ផ្ទាល់) → អក្សរក្នុងសារ → ភាសា app → default
+    phone = None
+    if msg.contact and msg.contact.user_id == msg.from_user.id:
+        phone = msg.contact.phone_number
+    lang = resolve_lang(chat_id, msg.from_user, text, phone)
+
     now = time.time()
     if now - last_autoreply.get(chat_id, 0) < AUTOREPLY_COOLDOWN:
         return
     last_autoreply[chat_id] = now
-    reply = pick_reply(friend, text) if text else f"បានទទួលហើយ {friend}! ចាំទំនេរបន្តិចបើកមើលណា។ 👀"
     try:
         await context.bot.send_message(
-            chat_id=chat_id, text=reply, business_connection_id=msg.business_connection_id
+            chat_id=chat_id,
+            text=choose_reply(chat_id, lang, friend, text),
+            business_connection_id=msg.business_connection_id,
         )
         state.stats["auto_replies"] += 1
     except Exception:
         logger.warning("តបសារ Business មិនបាន")
+
+
+async def handle_edited_business_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """អ្នកវាយប្រហារអាចផ្ញើសារស្អាត រួចកែដាក់ link ក្រោយ → scan សារដែលបានកែផងដែរ។"""
+    msg = update.edited_business_message
+    owner_id = await authorize_business(context, msg)
+    if owner_id is None or not await rate_ok(context, owner_id, msg):
+        return
+    await process_links(context, msg, owner_id, safe_name(msg.from_user), msg.chat.id, edited=True)
+
+
+@owner_only
+async def security_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "🔐 ការពារគណនី Telegram របស់អ្នក\n"
+        "(Bot មិនអាចមើល ឬទប់ការ login របស់គណនីអ្នកបានទេ — ត្រូវកំណត់ក្នុង Telegram ផ្ទាល់៖)\n\n"
+        "១. Settings > Privacy and Security > Two-Step Verification → បើក ហើយដាក់ password ខ្លាំង + email សង្គ្រោះ។ "
+        "អ្នកផ្សេង login ត្រូវការ password នេះបន្ថែមពី code ទើបចូលបាន។\n"
+        "២. បើមាន «Login Email» ក្នុង Privacy and Security សូមបើក។\n"
+        "៣. Settings > Devices៖ ពិនិត្យ device ចម្លែក ហើយចុច Terminate។ "
+        "កំណត់ «Automatically Terminate Old Sessions» ឱ្យខ្លី (ឧ. 1 សប្តាហ៍)។\n"
+        "៤. កុំផ្តល់ code login ឱ្យនរណា (រួមទាំងអ្នកអះអាងថាជា Telegram support)។\n"
+        "៥. បើក Passcode Lock/Face ID ក្នុង Telegram និងលើទូរស័ព្ទ។\n"
+        "៦. Privacy > Phone Number > ដាក់ Nobody។\n\n"
+        "បើទទួលបាន code login ដែលអ្នកមិនបានស្នើ = មានគេកំពុងព្យាយាម។ កុំប្រាប់ code ហើយបើក 2FA ភ្លាម។"
+    )
 
 
 # ───────────────────────────── Group scanning (ជម្រើស) ─────────────────────────────
@@ -802,10 +1193,17 @@ def main() -> None:
     app.add_handler(CommandHandler("block", block_command))
     app.add_handler(CommandHandler("unblock", unblock_command))
     app.add_handler(CommandHandler("blocked", blocked_command))
+    app.add_handler(CommandHandler("allow", allow_command))
+    app.add_handler(CommandHandler("deny", deny_command))
+    app.add_handler(CommandHandler("allowed", allowed_command))
+    app.add_handler(CommandHandler("security", security_command))
 
     app.add_handler(BusinessConnectionHandler(on_business_connection))
     app.add_handler(
         MessageHandler(filters.UpdateType.BUSINESS_MESSAGE & ~filters.COMMAND, handle_business_message)
+    )
+    app.add_handler(
+        MessageHandler(filters.UpdateType.EDITED_BUSINESS_MESSAGE, handle_edited_business_message)
     )
     app.add_handler(
         MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND & (filters.TEXT | filters.CAPTION),
@@ -824,7 +1222,8 @@ def main() -> None:
 
     logger.info("%s (%s) កំពុងដំណើរការ...", BOT_NAME, BOT_USERNAME)
     # ទទួលតែ update ដែលត្រូវការ (least privilege) ជំនួស ALL_TYPES
-    app.run_polling(allowed_updates=["message", "business_connection", "business_message"],
+    app.run_polling(allowed_updates=["message", "business_connection", "business_message",
+                                     "edited_business_message"],
                     drop_pending_updates=True)
 
 
