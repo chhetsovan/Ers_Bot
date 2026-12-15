@@ -211,7 +211,7 @@ class RateLimiter:
 
 chat_limiter = RateLimiter(RATE_LIMIT_MAX, RATE_LIMIT_WINDOW)
 scan_limiter = RateLimiter(5, 60)
-last_autoreply: dict[int, float] = {}
+last_autoreply = {}
 last_alert: dict[tuple, float] = {}
 
 # ───────────────────────────── Link Scanner ─────────────────────────────
