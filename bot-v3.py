@@ -1,6 +1,5 @@
-from __future__ import annotations
-from __future__ import annotations
-"""Koval Bot v10 - Business auto-reply, security, and Link Scanner"""
+"""
+Koval Bot v10 — Business auto-reply ច្រើនភាសា (ហៅឈ្មោះពេញ) + សុវត្ថិភាព + Link Scanner ស្វ័យប្រវត្តិ
 + ព័ត៌មានអ្នកផ្ញើ + ការពារសិទ្ធិប្រើ Bot + ម៉ូដសម្រាក Do Not Disturb (/dnd) + លុបសារស្វ័យប្រវត្តិក្រោយ 24ម៉ោង
 
 ⚠️ មុខងារលុបសារស្វ័យប្រវត្តិ ត្រូវការ៖
@@ -76,7 +75,7 @@ def _int(name: str, default: int) -> int:
         return default
 
 
-def _id_set(raw: str):
+def _id_set(raw: str) -> set[int]:
     return {int(x) for x in re.split(r"[,\s]+", raw) if x.strip().lstrip("-").isdigit()}
 
 
@@ -212,7 +211,7 @@ class RateLimiter:
 
 chat_limiter = RateLimiter(RATE_LIMIT_MAX, RATE_LIMIT_WINDOW)
 scan_limiter = RateLimiter(5, 60)
-last_autoreply = {}
+last_autoreply: dict[int, float] = {}
 last_alert: dict[tuple, float] = {}
 
 # ───────────────────────────── Link Scanner ─────────────────────────────
