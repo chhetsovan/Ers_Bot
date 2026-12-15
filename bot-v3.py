@@ -75,7 +75,7 @@ def _int(name: str, default: int) -> int:
         return default
 
 
-def _id_set(raw: str) -> set[int]:
+def _id_set(raw: str):
     return {int(x) for x in re.split(r"[,\s]+", raw) if x.strip().lstrip("-").isdigit()}
 
 
