@@ -1,5 +1,6 @@
 from __future__ import annotations
-Koval Bot v10 — Business auto-reply ច្រើនភាសា (ហៅឈ្មោះពេញ) + សុវត្ថិភាព + Link Scanner ស្វ័យប្រវត្តិ
+from __future__ import annotations
+"""Koval Bot v10 - Business auto-reply, security, and Link Scanner"""
 + ព័ត៌មានអ្នកផ្ញើ + ការពារសិទ្ធិប្រើ Bot + ម៉ូដសម្រាក Do Not Disturb (/dnd) + លុបសារស្វ័យប្រវត្តិក្រោយ 24ម៉ោង
 
 ⚠️ មុខងារលុបសារស្វ័យប្រវត្តិ ត្រូវការ៖
